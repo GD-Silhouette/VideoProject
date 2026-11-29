@@ -187,6 +187,12 @@ def lint_episode(ep: Episode) -> List[str]:
             warnings.append(f"{s.id}: bar chart has no items.")
         if v.template == "metric_callout":
             v.decimals = max(0, min(4, v.decimals))
+        if v.template == "broll_overlay":
+            v.fallback_metric.decimals = max(0, min(4, v.fallback_metric.decimals))
+    if ep.scenes:
+        share = sum(s.visual.template == "broll_overlay" for s in ep.scenes) / len(ep.scenes)
+        if share and not 0.2 <= share <= 0.3:
+            warnings.append(f"B-roll scenes are {share:.0%} of the episode (target 20-30%).")
     a, b = ep.shorts_scene_range
     secs = short_seconds(ep, a, b)
     if not SHORT_MIN_S <= secs <= SHORT_MAX_S:
@@ -282,7 +288,10 @@ def write_research_notes(ep: Episode, draft: EpisodeDraft, topic: str) -> Path:
     lines += [f"- [ ] {c}" for c in draft.claims_to_verify] or ["- (none listed)"]
     lines += ["", "## Narration", ""]
     for s in ep.scenes:
-        lines += [f"**{s.id}** ({s.visual.template})", "", s.narration_text, ""]
+        extra = ""
+        if s.visual.template == "broll_overlay":
+            extra = f" · footage: '{s.visual.search_query}' / '{s.visual.fallback_query}'"
+        lines += [f"**{s.id}** ({s.visual.template}{extra})", "", s.narration_text, ""]
     p.write_text("\n".join(lines), encoding="utf-8")
     return p
 
@@ -381,7 +390,29 @@ def apply_audio_durations(ep: Episode) -> None:
         log(f"  {scene.id}: {secs:.2f}s -> {scene.duration_in_frames} frames")
 
 
-# ── step 3: render ─────────────────────────────────────────────────────────
+# ── step 3: stock B-roll ─────────────────────────────────────────────────
+
+
+def source_broll(ep: Episode) -> None:
+    from stock_fetcher import StockFetcher
+
+    if not any(s.visual.template == "broll_overlay" for s in ep.scenes):
+        return
+    require_binary("ffprobe", "Install FFmpeg (it ships ffprobe): https://ffmpeg.org/download.html")
+    fetcher = StockFetcher(
+        ep.slug,
+        os.environ.get("PIXABAY_API_KEY"),
+        os.environ.get("PEXELS_API_KEY"),
+        log=log,
+    )
+    if not fetcher.has_any_provider:
+        log("warning: PIXABAY_API_KEY / PEXELS_API_KEY not set; B-roll scenes will use their fallback metric.")
+    log("Sourcing stock B-roll...")
+    stats = fetcher.process_episode(ep)
+    log(f"B-roll: {stats['fetched']} fetched, {stats['kept']} kept, {stats['fallback']} fell back to metric_callout.")
+
+
+# ── step 4: render ─────────────────────────────────────────────────────────
 
 
 def render(ep: Episode, props_path: Path) -> List[Path]:
@@ -424,6 +455,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
             "  --dry-run   script only, estimated timings; no TTS, no render\n"
             "  --render    full pipeline including both MP4 renders\n"
             "  --skip-tts  reuse existing episode.json + audio, re-measure, re-render\n"
+            "  --skip-broll  no stock-footage API calls; keep existing B-roll clips\n"
         ),
     )
     p.add_argument("--topic", required=True, help="Topic brief, e.g. \"Why Global Shipping Choke Points Are Driving Inflation\".")
@@ -434,6 +466,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     mode.add_argument("--dry-run", action="store_true", help="Generate episode.json via Claude with estimated frame counts; skip TTS and rendering.")
     mode.add_argument("--skip-tts", action="store_true", help="Reuse existing episode.json and audio files; re-measure with ffprobe and re-render.")
     p.add_argument("--render", action="store_true", help="Run the full pipeline including `npx remotion render` for MainEpisode and VerticalShort.")
+    p.add_argument("--skip-broll", action="store_true", help="Don't query stock APIs; keep existing B-roll paths (e.g. after swapping a clip by hand).")
     p.add_argument("--narration-dir", type=Path, help="Use your own recordings (<scene_id>.mp3/.wav) instead of ElevenLabs.")
     p.add_argument("--model", default=os.environ.get("ANTHROPIC_MODEL", DEFAULT_CLAUDE_MODEL), help=f"Claude model (default: {DEFAULT_CLAUDE_MODEL}).")
     p.add_argument("--tts-model", default=os.environ.get("ELEVENLABS_MODEL_ID", DEFAULT_TTS_MODEL), help=f"ElevenLabs model id (default: {DEFAULT_TTS_MODEL}).")
@@ -460,6 +493,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             ep.theme = args.theme
             log(f"Re-timing '{ep.slug}' from existing audio...")
             apply_audio_durations(ep)
+            if args.skip_broll:
+                log("--skip-broll: keeping existing B-roll paths, no stock API calls.")
+            else:
+                source_broll(ep)
             ep.shorts_scene_range = fit_shorts_range(ep, ep.shorts_scene_range)
         else:
             if not os.environ.get("ANTHROPIC_API_KEY"):
@@ -476,7 +513,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 else:
                     synthesize_tts(ep, args.tts_model)
                 apply_audio_durations(ep)
+                if not args.skip_broll:
+                    source_broll(ep)
                 ep.shorts_scene_range = fit_shorts_range(ep, ep.shorts_scene_range)
+            else:
+                log("Dry run: B-roll not sourced yet; broll scenes preview with their fallback metric.")
 
         for w in lint_episode(ep):
             log(f"warning: {w}")

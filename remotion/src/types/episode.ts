@@ -57,11 +57,37 @@ export interface MetricCalloutVisual {
   source: string;
 }
 
+export interface FallbackMetric {
+  title: string;
+  metric_value: number;
+  prefix: string;
+  suffix: string;
+  decimals: number;
+  context_line: string;
+}
+
+export interface BrollOverlayVisual {
+  template: "broll_overlay";
+  /** 2-3 concrete, filmable nouns for stock search, e.g. "container ship port". */
+  search_query: string;
+  /** Broader 1-2 word query used if the primary search finds nothing usable. */
+  fallback_query: string;
+  /** Path relative to remotion/public/ (staticFile), filled in by the pipeline; null = not fetched. */
+  video_file: string | null;
+  kicker: string;
+  headline: string;
+  stat_badge: string | null;
+  source_label: string;
+  /** Rendered as a metric_callout whenever no stock clip is available. */
+  fallback_metric: FallbackMetric;
+}
+
 export type Visual =
   | TitleCardVisual
   | LineChartVisual
   | BarComparisonVisual
-  | MetricCalloutVisual;
+  | MetricCalloutVisual
+  | BrollOverlayVisual;
 
 export type TemplateName = Visual["template"];
 

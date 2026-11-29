@@ -11,6 +11,7 @@ Local-first pipeline that turns a topic brief (plus optional research notes) int
 topic + notes ─► Claude (claude-sonnet-5-5, structured output) ─► script + visual JSON
              ─► ElevenLabs eleven_v4 (or your own recordings)  ─► one MP3 per scene
              ─► ffprobe → duration_in_frames = ceil((sec + 0.35) × 30)
+             ─► stock B-roll (Pixabay → Pexels) for broll_overlay scenes, QC'd + downloaded
              ─► episode.json ─► npx remotion render (MainEpisode, VerticalShort)
 ```
 
@@ -22,7 +23,9 @@ topic + notes ─► Claude (claude-sonnet-5-5, structured output) ─► script
 - Anthropic access: either sign in once with the `ant` CLI (`ant auth login`, no key needed) or an **Anthropic API key**
 - An **ElevenLabs API key + voice ID** (or your own recordings via `--narration-dir`)
 
-Neither is needed for the sample render.
+- Optional: a **Pixabay API key** (`PIXABAY_API_KEY`) for stock B-roll, and a Pexels key (`PEXELS_API_KEY`) as a second source. Without either, B-roll scenes render as their fallback metric card.
+
+None of these are needed for the sample render.
 
 ## Setup
 
@@ -80,12 +83,29 @@ python pipeline/build_episode.py --topic "..." --narration-dir ~/recordings/ep01
 | `--dry-run` | Claude only; estimated `duration_in_frames`; no TTS, no render. |
 | `--render` | Full pipeline including both renders. Without it, the default run stops after `episode.json` + audio. |
 | `--skip-tts` | Reuse `episodes/<slug>/episode.json` and existing audio, re-measure with ffprobe, re-render. |
+| `--skip-broll` | No stock-API calls; keep the B-roll clips already in `remotion/public/episodes/<slug>/broll/`. |
 | `--narration-dir` | Use your recordings named `<scene_id>.mp3`/`.wav` instead of TTS. |
 | `--slug`, `--model`, `--tts-model` | Overrides (`ANTHROPIC_MODEL`, `ELEVENLABS_MODEL_ID` env vars also work). |
 
 Each Claude run also writes `episodes/<slug>/claims_to_verify.md`: every number and claim in the script, with the source Claude relied on, plus the full narration. **Fact-check it before publishing.**
 
 Recommended loop: `--dry-run` → read `claims_to_verify.md` and edit `episodes/<slug>/episode.json` → preview in `npx remotion studio` → full run with `--narration-dir`, or a TTS run followed by `--skip-tts`.
+
+## Stock B-roll
+
+About 20–30% of scenes (the hook and section openers) use the `broll_overlay` template: full-bleed stock footage with a slow push-in, a dark scrim and a lower-third headline. After ffprobe fixes each scene's length, `pipeline/stock_fetcher.py`:
+
+1. Searches Pixabay videos (`video_type=film`, `safesearch=true`, `min_width=1920`, `per_page=20`) with the scene's `search_query`, then its `fallback_query`. If nothing qualifies and `PEXELS_API_KEY` is set, it tries Pexels with the same filters.
+2. Keeps only clips that are **at least as long as the scene + 0.5 s** (no looping), **strictly landscape, ≥ 1920 px wide** (preferring a ~1920 rendition over 4K), and **not already used** in the episode. It re-checks the downloaded file with ffprobe.
+3. Downloads the winner to `remotion/public/episodes/<slug>/broll/<scene_id>.mp4` (never hotlinked), and logs provider, id, page URL, videographer, resolution and duration in `episodes/<slug>/broll_manifest.json`.
+4. Caches every search response for 24 h in `episodes/.cache/` (Pixabay's API terms), so test runs don't hit the 100 requests/minute limit.
+5. If no clip passes, the scene becomes a `metric_callout` built from its `fallback_metric`. Remotion also renders that fallback whenever `video_file` is null, so a render never shows a blank frame.
+
+Swap a clip by hand: drop your MP4 over `remotion/public/episodes/<slug>/broll/<scene_id>.mp4`, then run `--skip-tts --skip-broll`. Re-runs without `--skip-broll` keep any existing clip that still covers the scene.
+
+Try a search without downloading anything: `python pipeline/stock_fetcher.py "container ship port" --seconds 20`.
+
+Pixabay asks that you show where footage comes from. `broll_manifest.json` has the credits for your video description.
 
 ## Offline self-test
 
@@ -94,19 +114,20 @@ Runs the whole Python pipeline with Claude and ElevenLabs intercepted at the HTT
 ```bash
 python tests/offline_selftest.py            # script → TTS → ffprobe → episode.json
 python tests/offline_selftest.py --render   # …and both MP4s
+python tests/broll_selftest.py              # B-roll search/QC/cache/download/fallback with a mocked Pixabay
 ```
 
 ## Layout
 
 ```
 .env.example  .gitignore  README.md
-pipeline/   requirements.txt  schemas.py  prompts.py  build_episode.py
+pipeline/   requirements.txt  schemas.py  prompts.py  build_episode.py  stock_fetcher.py
 remotion/   src/types/episode.ts  src/theme.ts  src/Root.tsx
-            src/components/{TitleCard,LineChartScene,BarComparisonScene,MetricCalloutScene,CaptionOverlay,SceneFrame,SceneRenderer}.tsx
+            src/components/{TitleCard,LineChartScene,BarComparisonScene,MetricCalloutScene,BrollOverlayScene,CaptionOverlay,SceneFrame,SceneRenderer}.tsx
             src/compositions/{MainEpisode,VerticalShort}.tsx  src/lib/{format,layout}.ts
             public/episodes/<slug>/   ← narration MP3s + a copy of episode.json (staticFile root)
-episodes/   sample-pilot/episode.json  <slug>/{episode.json,claims_to_verify.md,main_16x9.mp4,short_9x16.mp4}
-tests/      offline_selftest.py
+episodes/   sample-pilot/episode.json  <slug>/{episode.json,claims_to_verify.md,broll_manifest.json,main_16x9.mp4,short_9x16.mp4}
+tests/      offline_selftest.py  broll_selftest.py
 ```
 
 `remotion/src/types/episode.ts` and `pipeline/schemas.py` define the same schema; change both together.

@@ -10,3 +10,4 @@ remotion/out/
 remotion/public/episodes/*/
 !remotion/public/episodes/.gitkeep
 .DS_Store
+episodes/.cache/

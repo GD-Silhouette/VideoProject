@@ -16,7 +16,7 @@ spoken aloud.
 - Target runtime 8-12 minutes: write 22-30 scenes. Each scene's narration is \
 40-85 words (about 15-35 seconds spoken at ~150 words per minute). Aim for \
 1,300-1,750 narration words in total.
-- Scene 1 is the hook and uses the `title_card` template. Its narration opens \
+- Scene 1 is the hook and uses the `broll_overlay` template. Its narration opens \
 cold with the single most surprising fact or tension in the story, then poses \
 the question the episode answers. The first ~20 seconds decide retention: no \
 greetings, no channel intro, no "in this video".
@@ -39,10 +39,33 @@ eyes and ears stay in sync.
 ## Visual instructions
 - Choose the template that best fits the beat: `line_chart` for change over \
 time, `bar_comparison` for ranking or comparing 3-7 things, `metric_callout` \
-for one number that should land hard, `title_card` for the hook and for \
-chapter breaks (use at most one chapter card every ~6 scenes).
+for one number that should land hard, `broll_overlay` (real stock footage with \
+a headline overlay) for the opening hook and major narrative transitions, \
+`title_card` sparingly for a chapter break when footage would not fit.
+- Use `broll_overlay` on 20-30% of scenes: the opening hook and the scenes that \
+open a new section of the argument. Never use it for a dense data beat that a \
+`line_chart` or `bar_comparison` would communicate faster.
+- broll_overlay rules:
+  - `search_query`: 2-3 concrete, filmable, physical nouns a stock videographer \
+would have shot (e.g. "container ship port", "semiconductor factory", \
+"power grid substation", "trading floor screens", "city skyline night", \
+"server room"). Never abstract concepts ("inflation", "monetary policy", \
+"recession"), never brand, company or trademark names, never named people.
+  - `fallback_query`: a broader 1-2 word filmable subject (e.g. "cargo ship", \
+"factory", "skyline").
+  - Keep broll_overlay narration to 40-55 words (about 15-22 seconds): most \
+stock clips run 10-30 seconds and a clip must outlast its scene.
+  - `video_file`: always null (the pipeline fills it in).
+  - `kicker` max 3 words; `headline` 4-8 words; `stat_badge` a short metric \
+pill like "$1.4T trade volume" or null.
+  - `fallback_metric`: always a real, sourced number for the same beat with valid \
+numeric fields (decimals 0-2). It is shown instead of the footage if no \
+suitable clip exists, so the narration must still make sense with it.
+  - `source_label`: name the data source, e.g. "Source: World Bank".
 - Never use the same template in two consecutive scenes. Across the episode, \
 use each data template several times.
+- Narration over a `broll_overlay` scene should paint the physical picture \
+(ships, ports, factories) rather than read out a chart.
 - On-screen text must be short: titles <= 60 characters, subtitles state units \
 and scope, bar labels <= 28 characters, callout_text <= 60 characters, \
 context_line <= 90 characters.

@@ -127,6 +127,30 @@
         "context_line": "About 10–14 extra days at sea on an Asia–Europe route",
         "source": "Industry routing estimates (sample data)"
       }
+    },
+    {
+      "id": "scene_05",
+      "narration_text": "Now picture the ports themselves. When a canal closes, ships arrive late and all at once, and cranes, berths and trucks have to absorb weeks of cargo in days. That bunching is where delays spread inland, and where the next round of price pressure starts.",
+      "audio_file": null,
+      "duration_in_frames": 530,
+      "visual": {
+        "template": "broll_overlay",
+        "search_query": "container ship port",
+        "fallback_query": "cargo ship",
+        "video_file": null,
+        "kicker": "Ports under strain",
+        "headline": "When ships arrive all at once",
+        "stat_badge": "+10–14 days per voyage",
+        "source_label": "Source: Drewry, UNCTAD (sample data)",
+        "fallback_metric": {
+          "title": "Asia–Europe container voyages delayed",
+          "metric_value": 12,
+          "prefix": "~",
+          "suffix": " days",
+          "decimals": 0,
+          "context_line": "Typical added transit time when ships reroute around Africa"
+        }
+      }
     }
   ]
 }

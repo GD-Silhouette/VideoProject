@@ -76,8 +76,36 @@ class MetricCalloutVisual(_Strict):
     source: str
 
 
+class FallbackMetric(_Strict):
+    title: str
+    metric_value: float
+    prefix: str
+    suffix: str
+    decimals: int = Field(description="Decimal places to display, 0-2.")
+    context_line: str
+
+
+class BrollOverlayVisual(_Strict):
+    template: Literal["broll_overlay"]
+    search_query: str = Field(
+        description="2-3 concrete, filmable physical nouns for stock-footage search, e.g. 'container ship port'. "
+        "No abstract concepts, no brand names."
+    )
+    fallback_query: str = Field(description="Broader 1-2 word filmable query, e.g. 'cargo ship'.")
+    video_file: Optional[str] = Field(
+        description="Always null when writing the script; the pipeline fills in the downloaded clip path."
+    )
+    kicker: str = Field(description="Short uppercase category tag, max 3 words.")
+    headline: str = Field(description="Concise 4-8 word overlay headline.")
+    stat_badge: Optional[str] = Field(description="Optional crisp metric pill, e.g. '$1.4T Trade Volume', or null.")
+    source_label: str = Field(description="e.g. 'Source: World Bank / Pixabay'.")
+    fallback_metric: FallbackMetric = Field(
+        description="A real, sourced number for this beat; shown as a metric_callout if no stock clip is found."
+    )
+
+
 Visual = Annotated[
-    Union[TitleCardVisual, LineChartVisual, BarComparisonVisual, MetricCalloutVisual],
+    Union[TitleCardVisual, LineChartVisual, BarComparisonVisual, MetricCalloutVisual, BrollOverlayVisual],
     Field(discriminator="template"),
 ]
 

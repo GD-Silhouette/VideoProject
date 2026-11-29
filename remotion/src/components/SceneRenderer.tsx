@@ -5,6 +5,7 @@ import { TitleCard } from "./TitleCard";
 import { LineChartScene } from "./LineChartScene";
 import { BarComparisonScene } from "./BarComparisonScene";
 import { MetricCalloutScene } from "./MetricCalloutScene";
+import { BrollOverlayScene } from "./BrollOverlayScene";
 
 export const SceneRenderer: React.FC<{ visual: Visual; t: ThemeTokens }> = ({ visual, t }) => {
   switch (visual.template) {
@@ -16,6 +17,8 @@ export const SceneRenderer: React.FC<{ visual: Visual; t: ThemeTokens }> = ({ vi
       return <BarComparisonScene visual={visual} t={t} />;
     case "metric_callout":
       return <MetricCalloutScene visual={visual} t={t} />;
+    case "broll_overlay":
+      return <BrollOverlayScene visual={visual} t={t} />;
     default: {
       const never: never = visual;
       throw new Error(`Unknown visual template: ${JSON.stringify(never)}`);
