@@ -358,23 +358,52 @@ def import_narration(ep: Episode, narration_dir: Path) -> None:
     log(f"Imported {len(ep.scenes)} narration files from {narration_dir}")
 
 
-def apply_audio_durations(ep: Episode) -> None:
+def find_scene_audio(ep: Episode, scene, narration_dir: Optional[Path] = None) -> Optional[str]:
+    """Locate a scene's narration on disk; returns a path relative to remotion/public, or None.
+
+    Order: the audio_file already in episode.json, then remotion/public/episodes/<slug>/narration/,
+    then remotion/public/episodes/<slug>/ (where TTS writes), then --narration-dir (copied in).
+    """
+    public = REMOTION_DIR / "public"
+    if scene.audio_file and (public / scene.audio_file).is_file():
+        return scene.audio_file
+    ep_dir = PUBLIC_EPISODES_DIR / ep.slug
+    for folder, rel_prefix in ((ep_dir / "narration", f"episodes/{ep.slug}/narration"),
+                               (ep_dir, f"episodes/{ep.slug}")):
+        for ext in AUDIO_EXTS:
+            if (folder / f"{scene.id}{ext}").is_file():
+                return f"{rel_prefix}/{scene.id}{ext}"
+    if narration_dir:
+        for ext in AUDIO_EXTS:
+            src = narration_dir / f"{scene.id}{ext}"
+            if src.is_file():
+                ep_dir.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, ep_dir / src.name)
+                return f"episodes/{ep.slug}/{src.name}"
+    return None
+
+
+def apply_audio_durations(ep: Episode, narration_dir: Optional[Path] = None) -> None:
+    """Attach each scene's narration (re-discovering it on disk if needed) and lock timing with ffprobe."""
     require_binary("ffprobe", "Install FFmpeg (it ships ffprobe): https://ffmpeg.org/download.html")
+    silent = []
     for scene in ep.scenes:
-        if not scene.audio_file:
-            # Pick up a clip dropped into remotion/public/episodes/<slug>/ by hand.
-            found = next((f"episodes/{ep.slug}/{scene.id}{ext}" for ext in AUDIO_EXTS
-                          if (PUBLIC_EPISODES_DIR / ep.slug / f"{scene.id}{ext}").exists()), None)
-            if not found:
-                log(f"  {scene.id}: no audio, keeping {scene.duration_in_frames} frames (silent)")
-                continue
-            scene.audio_file = found
-        path = REMOTION_DIR / "public" / scene.audio_file
-        if not path.exists():
-            raise PipelineError(f"Missing audio for {scene.id}: {path}")
-        secs = ffprobe_duration(path)
+        found = find_scene_audio(ep, scene, narration_dir)
+        if not found:
+            if scene.audio_file:
+                log(f"  warning: {scene.id}: {scene.audio_file} is missing on disk")
+            scene.audio_file = None
+            silent.append(scene.id)
+            log(f"  {scene.id}: no audio found, keeping {scene.duration_in_frames} frames (silent)")
+            continue
+        if found != scene.audio_file:
+            log(f"  {scene.id}: found {found}")
+        scene.audio_file = found
+        secs = ffprobe_duration(REMOTION_DIR / "public" / found)
         scene.duration_in_frames = frames_from_seconds(secs)
         log(f"  {scene.id}: {secs:.2f}s -> {scene.duration_in_frames} frames")
+    if silent:
+        log(f"warning: {len(silent)} scene(s) have no narration: {', '.join(silent)}")
 
 
 # ── step 3: stock B-roll ─────────────────────────────────────────────────
@@ -501,14 +530,12 @@ def load_episode_file(path: Path) -> Episode:
 def produce_media(ep: Episode, args: argparse.Namespace) -> None:
     """Narration -> ffprobe timing -> B-roll, for an episode whose script is settled."""
     if args.skip_tts:
-        if args.narration_dir:
-            import_narration(ep, args.narration_dir)
-        log(f"--skip-tts: re-timing '{ep.slug}' from existing audio...")
+        log(f"--skip-tts: looking for existing narration for '{ep.slug}' and re-timing it...")
     elif args.narration_dir:
         import_narration(ep, args.narration_dir)
     else:
         synthesize_tts(ep, args.tts_model, force=args.force_tts)
-    apply_audio_durations(ep)
+    apply_audio_durations(ep, args.narration_dir if args.skip_tts else None)
     if args.skip_broll:
         log("--skip-broll: keeping existing B-roll paths, no stock API calls.")
     else:

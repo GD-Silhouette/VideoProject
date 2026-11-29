@@ -87,6 +87,25 @@ def pick_rendition(renditions: List[dict]) -> Optional[dict]:
     return min(pool, key=lambda r: abs(int(r["width"]) - MIN_WIDTH))
 
 
+def replace_with_retry(src: Path, dst: Path, attempts: int = 5, delay: float = 0.25) -> None:
+    """os.replace that survives a brief Windows lock (WinError 32: Defender / indexer scanning the new file)."""
+    for i in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if i == attempts - 1:
+                raise
+            time.sleep(delay)
+
+
+def unlink_quietly(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass  # still locked on Windows; the startup sweep removes it next run
+
+
 def probe_video(path: Path) -> Optional[dict]:
     try:
         out = subprocess.run(
@@ -253,7 +272,7 @@ class StockFetcher:
         if cand.size and cand.size > MAX_DOWNLOAD_BYTES:
             return False
         dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dest.with_suffix(".part")
+        tmp = dest.with_name(f"{dest.stem}_{os.getpid()}.part")
         try:
             with self.client.stream("GET", cand.url) as resp:
                 resp.raise_for_status()
@@ -264,20 +283,37 @@ class StockFetcher:
                         if written > MAX_DOWNLOAD_BYTES:
                             raise ValueError("clip larger than download cap")
                         f.write(chunk)
+                    f.flush()
+                    os.fsync(f.fileno())
+            # Both the file handle and the HTTP stream are closed here.
         except (httpx.HTTPError, ValueError, OSError) as e:
             self.log(f"    download failed for {cand.video_id}: {e}")
-            tmp.unlink(missing_ok=True)
+            unlink_quietly(tmp)
             return False
         # Post-download QC on the actual file, not just the API metadata.
         info = probe_video(tmp)
         if not info or info["width"] < MIN_WIDTH or info["width"] <= info["height"] or info["duration"] < min_seconds - 0.25:
             self.log(f"    {cand.video_id} failed file QC ({info}); trying next")
-            tmp.unlink(missing_ok=True)
+            unlink_quietly(tmp)
             return False
         cand.duration = round(info["duration"], 2)
         cand.width, cand.height = info["width"], info["height"]
-        os.replace(tmp, dest)
+        try:
+            replace_with_retry(tmp, dest)
+        except OSError as e:
+            self.log(f"    could not move {tmp.name} into place ({e}); trying next")
+            unlink_quietly(tmp)
+            return False
         return True
+
+    def sweep_partial_downloads(self) -> None:
+        """Remove .part files left by an interrupted or crashed run."""
+        if not self.broll_dir.is_dir():
+            return
+        for part in self.broll_dir.glob("*.part"):
+            unlink_quietly(part)
+            if not part.exists():
+                self.log(f"  removed leftover partial download {part.name}")
 
     # ── manifest ──
 
@@ -308,6 +344,7 @@ class StockFetcher:
         broll_scenes = [s for s in ep.scenes if s.visual.template == "broll_overlay"]
         if not broll_scenes:
             return stats
+        self.sweep_partial_downloads()
         # Clips we keep stay reserved so they are not picked twice.
         for s in broll_scenes:
             entry = manifest.get(s.id)
@@ -321,15 +358,24 @@ class StockFetcher:
             rel = f"episodes/{self.slug}/broll/{scene.id}.mp4"
 
             # Reuse an existing clip (fetched earlier or swapped in by hand) if it still covers the scene.
-            existing = PUBLIC_DIR / visual.video_file if visual.video_file else dest
-            if existing.exists():
+            # Check the path in episode.json first, then broll/<scene_id>.mp4 (e.g. after an interrupted run).
+            candidates_on_disk = [PUBLIC_DIR / visual.video_file] if visual.video_file else []
+            if dest not in candidates_on_disk:
+                candidates_on_disk.append(dest)
+            reused = False
+            for existing in candidates_on_disk:
+                if not existing.exists():
+                    continue
                 info = probe_video(existing)
                 if info and info["duration"] >= need - 0.25 and info["width"] > info["height"]:
                     visual.video_file = existing.relative_to(PUBLIC_DIR).as_posix()
                     stats["kept"] += 1
                     self.log(f"  {scene.id}: keeping {visual.video_file} ({info['duration']:.1f}s)")
-                    continue
-                self.log(f"  {scene.id}: existing clip too short or not landscape; re-sourcing")
+                    reused = True
+                    break
+                self.log(f"  {scene.id}: {existing.name} is unreadable, too short or not landscape; re-sourcing")
+            if reused:
+                continue
 
             chosen: Optional[Candidate] = None
             if self.has_any_provider:

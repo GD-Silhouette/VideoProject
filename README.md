@@ -99,7 +99,7 @@ python pipeline/build_episode.py --episode-json episodes/<slug>/episode.json --n
 | `--theme light\|dark` | Visual theme (default `light` for new scripts; the JSON's own theme with `--episode-json`). |
 | `--dry-run` | Claude only; estimated `duration_in_frames`; no TTS, no render. |
 | `--render` | Full pipeline including both renders. Without it, the default run stops after `episode.json` + audio. |
-| `--skip-tts` | Reuse `episodes/<slug>/episode.json` and existing audio, re-measure with ffprobe, re-render. |
+| `--skip-tts` | No ElevenLabs calls. Finds each scene's existing audio (the path in episode.json, else `remotion/public/episodes/<slug>/narration/<scene_id>.mp3`, else `remotion/public/episodes/<slug>/<scene_id>.mp3`, else `--narration-dir`) and re-times it with ffprobe. |
 | `--skip-broll` | No stock-API calls; keep the B-roll clips already in `remotion/public/episodes/<slug>/broll/`. |
 | `--narration-dir` | Use your recordings named `<scene_id>.mp3`/`.wav` instead of TTS. |
 | `--slug`, `--model`, `--tts-model` | Overrides (`ANTHROPIC_MODEL`, `ELEVENLABS_MODEL_ID` env vars also work). |
@@ -118,7 +118,7 @@ About 20–30% of scenes (the hook and section openers) use the `broll_overlay` 
 4. Caches every search response for 24 h in `episodes/.cache/` (Pixabay's API terms), so test runs don't hit the 100 requests/minute limit.
 5. If no clip passes, the scene becomes a `metric_callout` built from its `fallback_metric`. Remotion also renders that fallback whenever `video_file` is null, so a render never shows a blank frame.
 
-Swap a clip by hand: drop your MP4 over `remotion/public/episodes/<slug>/broll/<scene_id>.mp4`, then run `--skip-tts --skip-broll`. Re-runs without `--skip-broll` keep any existing clip that still covers the scene.
+Swap a clip by hand: drop your MP4 over `remotion/public/episodes/<slug>/broll/<scene_id>.mp4`, then run `--skip-tts --skip-broll`. Re-runs without `--skip-broll` keep any existing clip that still covers the scene, including one left by an interrupted run. Downloads go to a `<scene_id>_<pid>.part` file that is moved into place with retries, so a Windows Defender scan (WinError 32) doesn't abort the run; leftover `.part` files are swept at startup.
 
 Try a search without downloading anything: `python pipeline/stock_fetcher.py "container ship port" --seconds 20`.
 
@@ -134,6 +134,7 @@ python tests/offline_selftest.py --render   # …and both MP4s
 python tests/broll_selftest.py              # B-roll search/QC/cache/download/fallback with a mocked Pixabay
 python tests/schema_smoketest.py            # flat LLM schema is union-free and round-trips every template
 python tests/episode_json_selftest.py       # --episode-json / --skip-llm, edits kept, unchanged narration reused
+python tests/resume_selftest.py             # --skip-tts audio re-discovery, Windows file-lock retry, clip reuse
 ```
 
 ## Layout
@@ -146,7 +147,7 @@ remotion/   src/types/episode.ts  src/theme.ts  src/Root.tsx
             src/compositions/{MainEpisode,VerticalShort}.tsx  src/lib/{format,layout}.ts
             public/episodes/<slug>/   ← narration MP3s + a copy of episode.json (staticFile root)
 episodes/   sample-pilot/episode.json  <slug>/{episode.json,claims_to_verify.md,broll_manifest.json,main_16x9.mp4,short_9x16.mp4}
-tests/      offline_selftest.py  broll_selftest.py  schema_smoketest.py  episode_json_selftest.py
+tests/      offline_selftest.py  broll_selftest.py  schema_smoketest.py  episode_json_selftest.py  resume_selftest.py
 ```
 
 `remotion/src/types/episode.ts` and `pipeline/schemas.py` define the same schema; change both together.

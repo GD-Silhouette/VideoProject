@@ -93,7 +93,7 @@ def main() -> int:
     el_client.ElevenLabs = lambda **kw: real_el(httpx_client=httpx.Client(transport=httpx.MockTransport(eleven_handler)), **kw)  # type: ignore
 
     os.environ.update(ANTHROPIC_API_KEY="test", ELEVENLABS_API_KEY="test", ELEVENLABS_VOICE_ID="voice_test")
-    args = ["--topic", "Pipeline self test", "--slug", SLUG, "--theme", "dark"]
+    args = ["--topic", "Pipeline self test", "--slug", SLUG, "--theme", "dark", "--force-tts"]
     if "--render" in sys.argv:
         args.append("--render")
     rc = be.main(args)
