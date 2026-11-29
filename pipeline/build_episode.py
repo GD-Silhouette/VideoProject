@@ -35,11 +35,10 @@ from pydantic import ValidationError
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from prompts import SYSTEM_PROMPT, build_user_prompt  # noqa: E402
 from schemas import (  # noqa: E402
-    DEFAULT_SCENE_FRAMES,
     FPS,
     Episode,
-    EpisodeDraft,
-    Scene,
+    LLMEpisodeDraft,
+    draft_to_episode,
 )
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -70,13 +69,6 @@ def log(msg: str) -> None:
 def slugify(text: str, max_len: int = 60) -> str:
     s = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
     return (s[:max_len].rstrip("-")) or "episode"
-
-
-def estimate_frames(text: str) -> int:
-    words = len(text.split())
-    if words == 0:
-        return DEFAULT_SCENE_FRAMES
-    return max(DEFAULT_SCENE_FRAMES, math.ceil((words / WORDS_PER_SECOND + BREATH_SECONDS) * FPS))
 
 
 def frames_from_seconds(duration_sec: float) -> int:
@@ -203,7 +195,7 @@ def lint_episode(ep: Episode) -> List[str]:
 # ── step 1: Claude script + visuals ────────────────────────────────────────
 
 
-def generate_draft(topic: str, notes: Optional[str], model: str) -> EpisodeDraft:
+def generate_draft(topic: str, notes: Optional[str], model: str) -> LLMEpisodeDraft:
     import anthropic
 
     try:
@@ -221,9 +213,9 @@ def generate_draft(topic: str, notes: Optional[str], model: str) -> EpisodeDraft
             max_tokens=64000,
             system=SYSTEM_PROMPT,
             messages=[{"role": "user", "content": build_user_prompt(topic, notes)}],
-            # Pydantic class -> JSON schema via the SDK's transform_schema, sent as
-            # output_config.format; the response is validated back into EpisodeDraft.
-            output_format=EpisodeDraft,
+            # Flat, union-free Pydantic model -> JSON schema via the SDK's transform_schema,
+            # sent as output_config.format (the full Episode union compiles too large).
+            output_format=LLMEpisodeDraft,
             thinking={"type": "adaptive"},
             output_config={"effort": "high"},
             # If a safety classifier declines, the server retries on a fallback model.
@@ -253,35 +245,17 @@ def generate_draft(topic: str, notes: Optional[str], model: str) -> EpisodeDraft
     draft = message.parsed_output
     if draft is None:
         text = "".join(b.text for b in message.content if b.type == "text")
-        draft = EpisodeDraft.model_validate_json(text)
+        draft = LLMEpisodeDraft.model_validate_json(text)
     return draft
 
 
-def draft_to_episode(draft: EpisodeDraft, slug: str, theme: str) -> Episode:
-    scenes = []
-    for i, s in enumerate(draft.scenes, start=1):
-        scenes.append(
-            Scene(
-                id=f"scene_{i:02d}",
-                narration_text=s.narration_text.strip(),
-                audio_file=None,
-                duration_in_frames=estimate_frames(s.narration_text),
-                visual=s.visual,
-            )
-        )
-    ep = Episode(
-        episode_title=draft.episode_title,
-        slug=slug,
-        theme=theme,  # type: ignore[arg-type]
-        fps=FPS,
-        shorts_scene_range=(draft.shorts_scene_start, draft.shorts_scene_end),
-        scenes=scenes,
-    )
+def finalize_draft(draft: LLMEpisodeDraft, slug: str, theme: str) -> Episode:
+    ep = draft_to_episode(draft, slug=slug, theme=theme)
     ep.shorts_scene_range = fit_shorts_range(ep, ep.shorts_scene_range)
     return ep
 
 
-def write_research_notes(ep: Episode, draft: EpisodeDraft, topic: str) -> Path:
+def write_research_notes(ep: Episode, draft: LLMEpisodeDraft, topic: str) -> Path:
     p = EPISODES_DIR / ep.slug / "claims_to_verify.md"
     p.parent.mkdir(parents=True, exist_ok=True)
     lines = [f"# Fact-check list: {ep.episode_title}", "", f"Topic brief: {topic}", ""]
@@ -504,7 +478,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 log("ANTHROPIC_API_KEY not set; using your `ant auth login` profile if there is one.")
             notes = args.data_file.read_text(encoding="utf-8") if args.data_file else None
             draft = generate_draft(args.topic, notes, args.model)
-            ep = draft_to_episode(draft, slug, args.theme)
+            ep = finalize_draft(draft, slug, args.theme)
             notes_path = write_research_notes(ep, draft, args.topic)
             log(f"Fact-check list: {notes_path.relative_to(ROOT)}")
             if not args.dry_run:

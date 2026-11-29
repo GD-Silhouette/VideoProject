@@ -20,6 +20,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "pipeline"))
+sys.path.insert(0, str(ROOT / "tests"))
 
 import anthropic  # noqa: E402
 import httpx  # noqa: E402  (elevenlabs transport)
@@ -27,12 +28,15 @@ import build_episode as be  # noqa: E402
 
 SLUG = "pipeline-selftest"
 sample = json.loads((ROOT / "episodes/sample-pilot/episode.json").read_text())
+from schema_smoketest import flatten  # noqa: E402
+
 draft = {
     "episode_title": sample["episode_title"],
     "slug": "ignored-by-pipeline",
-    "shorts_scene_start": 1,
-    "shorts_scene_end": 3,
-    "scenes": [{"id": s["id"], "narration_text": s["narration_text"], "visual": s["visual"]} for s in sample["scenes"]],
+    "theme": "light",
+    "shorts_start_index": 1,
+    "shorts_end_index": 3,
+    "scenes": [flatten(s) for s in sample["scenes"]],
     "claims_to_verify": ["Drewry WCI peaked near $5,900/FEU in July 2024 (Drewry)."],
 }
 captured: dict = {}
@@ -100,6 +104,7 @@ def main() -> int:
     print("\n== Claude request ==")
     print("model:", b["model"], "| max_tokens:", b["max_tokens"], "| thinking:", b.get("thinking"), "| effort:", b["output_config"].get("effort"))
     print("output_config.format.type:", fmt["type"], "| schema top-level keys:", sorted(fmt["schema"]["properties"]))
+    assert "anyOf" not in json.dumps(fmt["schema"]), "schema sent to Claude must be union-free"
     print("fallbacks:", b.get("fallbacks"), "| anthropic-beta:", captured["claude_headers"].get("anthropic-beta"), "| stream:", b.get("stream"))
     print("\n== ElevenLabs requests ==")
     for r in captured["eleven"]:
