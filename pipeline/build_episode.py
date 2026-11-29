@@ -1,0 +1,496 @@
+#!/usr/bin/env python3
+"""Data-explainer video engine: topic brief -> narrated, rendered MP4s.
+
+Pipeline:  Claude (script + visual JSON)  ->  ElevenLabs TTS (or your own
+recordings)  ->  ffprobe durations  ->  episode.json  ->  Remotion render.
+
+Examples
+--------
+  # Script only (Claude API), estimated timings, no TTS, no render:
+  python pipeline/build_episode.py --topic "Why Global Shipping Choke Points Are Driving Inflation" --dry-run
+
+  # Everything: script, narration, timing, MainEpisode + VerticalShort MP4s:
+  python pipeline/build_episode.py --topic "..." --data-file notes.txt --render
+
+  # Re-render from existing episode.json + MP3s (no Claude or ElevenLabs spend):
+  python pipeline/build_episode.py --topic "..." --skip-tts
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+from dotenv import load_dotenv
+from pydantic import ValidationError
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from prompts import SYSTEM_PROMPT, build_user_prompt  # noqa: E402
+from schemas import (  # noqa: E402
+    DEFAULT_SCENE_FRAMES,
+    FPS,
+    Episode,
+    EpisodeDraft,
+    Scene,
+)
+
+ROOT = Path(__file__).resolve().parent.parent
+REMOTION_DIR = ROOT / "remotion"
+EPISODES_DIR = ROOT / "episodes"
+PUBLIC_EPISODES_DIR = REMOTION_DIR / "public" / "episodes"
+
+DEFAULT_CLAUDE_MODEL = "claude-sonnet-5-5"
+DEFAULT_TTS_MODEL = "eleven_v4"
+TTS_OUTPUT_FORMAT = "mp3_44100_128"
+BREATH_SECONDS = 0.35
+WORDS_PER_SECOND = 2.5  # ~150 wpm, used only for dry-run estimates
+SHORT_MIN_S, SHORT_MAX_S = 40.0, 60.0
+AUDIO_EXTS = (".mp3", ".wav", ".m4a", ".aac", ".flac")
+
+
+class PipelineError(RuntimeError):
+    pass
+
+
+def log(msg: str) -> None:
+    print(f"[engine] {msg}", flush=True)
+
+
+# ── helpers ────────────────────────────────────────────────────────────────
+
+
+def slugify(text: str, max_len: int = 60) -> str:
+    s = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return (s[:max_len].rstrip("-")) or "episode"
+
+
+def estimate_frames(text: str) -> int:
+    words = len(text.split())
+    if words == 0:
+        return DEFAULT_SCENE_FRAMES
+    return max(DEFAULT_SCENE_FRAMES, math.ceil((words / WORDS_PER_SECOND + BREATH_SECONDS) * FPS))
+
+
+def frames_from_seconds(duration_sec: float) -> int:
+    return math.ceil((duration_sec + BREATH_SECONDS) * FPS)
+
+
+def require_binary(name: str, hint: str) -> str:
+    path = shutil.which(name)
+    if not path:
+        raise PipelineError(f"`{name}` was not found on PATH. {hint}")
+    return path
+
+
+def ffprobe_duration(path: Path) -> float:
+    out = subprocess.run(
+        [
+            "ffprobe", "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            str(path),
+        ],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+    try:
+        return float(out)
+    except ValueError as e:
+        raise PipelineError(f"ffprobe returned no duration for {path}: {out!r}") from e
+
+
+def write_episode(ep: Episode) -> Tuple[Path, Path]:
+    """Save episode.json to episodes/<slug>/ and remotion/public/episodes/<slug>/."""
+    data = ep.model_dump(mode="json")
+    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    paths = (EPISODES_DIR / ep.slug / "episode.json", PUBLIC_EPISODES_DIR / ep.slug / "episode.json")
+    for p in paths:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+    return paths
+
+
+def load_episode(slug: str) -> Episode:
+    for p in (EPISODES_DIR / slug / "episode.json", PUBLIC_EPISODES_DIR / slug / "episode.json"):
+        if p.exists():
+            try:
+                return Episode.model_validate_json(p.read_text(encoding="utf-8"))
+            except ValidationError as e:
+                raise PipelineError(f"{p} does not match the Episode schema:\n{e}") from e
+    raise PipelineError(
+        f"No episode.json found for slug '{slug}'. Run without --skip-tts first, or pass --slug."
+    )
+
+
+def short_seconds(ep: Episode, start: int, end: int) -> float:
+    return sum(s.duration_in_frames for s in ep.scenes[start : end + 1]) / FPS
+
+
+def fit_shorts_range(ep: Episode, preferred: Tuple[int, int]) -> Tuple[int, int]:
+    """Keep the model's pick if it lands in 40-60 s; otherwise choose the
+    contiguous window closest to it that does (or the closest to 50 s)."""
+    n = len(ep.scenes)
+    if n == 0:
+        return (0, 0)
+    a = min(max(0, preferred[0]), n - 1)
+    b = min(max(a, preferred[1]), n - 1)
+    if SHORT_MIN_S <= short_seconds(ep, a, b) <= SHORT_MAX_S:
+        return (a, b)
+    best: Optional[Tuple[float, Tuple[int, int]]] = None
+    for i in range(n):
+        for j in range(i, n):
+            secs = short_seconds(ep, i, j)
+            if secs > SHORT_MAX_S + 30:
+                break
+            in_range = SHORT_MIN_S <= secs <= SHORT_MAX_S
+            dist = abs(i - a) + abs(j - b)
+            score = (0 if in_range else 1000 + abs(secs - 50)) + dist * 2 + (5 if i == 0 else 0)
+            if best is None or score < best[0]:
+                best = (score, (i, j))
+    assert best is not None
+    if best[1] != (a, b):
+        log(
+            f"Shorts range {a}-{b} runs {short_seconds(ep, a, b):.1f}s; "
+            f"using {best[1][0]}-{best[1][1]} ({short_seconds(ep, *best[1]):.1f}s) instead."
+        )
+    return best[1]
+
+
+def lint_episode(ep: Episode) -> List[str]:
+    """Non-fatal editorial checks, printed as warnings."""
+    warnings = []
+    total = sum(s.duration_in_frames for s in ep.scenes) / FPS
+    if not 8 * 60 <= total <= 12 * 60:
+        warnings.append(f"Main episode runs {total / 60:.1f} min (target 8-12).")
+    for prev, cur in zip(ep.scenes, ep.scenes[1:]):
+        if prev.visual.template == cur.visual.template:
+            warnings.append(f"{prev.id} and {cur.id} both use '{cur.visual.template}'.")
+    for s in ep.scenes:
+        secs = s.duration_in_frames / FPS
+        if not 12 <= secs <= 40:
+            warnings.append(f"{s.id} runs {secs:.1f}s (target 15-35s).")
+        v = s.visual
+        if v.template == "line_chart":
+            if v.highlight_index is not None and not 0 <= v.highlight_index < len(v.points):
+                warnings.append(f"{s.id}: highlight_index {v.highlight_index} is out of range; cleared.")
+                v.highlight_index = None
+            if len(v.points) < 2:
+                warnings.append(f"{s.id}: line chart has fewer than 2 points.")
+        if v.template == "bar_comparison" and not v.items:
+            warnings.append(f"{s.id}: bar chart has no items.")
+        if v.template == "metric_callout":
+            v.decimals = max(0, min(4, v.decimals))
+    a, b = ep.shorts_scene_range
+    secs = short_seconds(ep, a, b)
+    if not SHORT_MIN_S <= secs <= SHORT_MAX_S:
+        warnings.append(f"Short (scenes {a}-{b}) runs {secs:.1f}s (target 40-60).")
+    return warnings
+
+
+# ── step 1: Claude script + visuals ────────────────────────────────────────
+
+
+def generate_draft(topic: str, notes: Optional[str], model: str) -> EpisodeDraft:
+    import anthropic
+
+    client = anthropic.Anthropic()  # reads ANTHROPIC_API_KEY
+    log(f"Writing script with {model} (structured output, streaming)...")
+    try:
+        with client.beta.messages.stream(
+            model=model,
+            max_tokens=64000,
+            system=SYSTEM_PROMPT,
+            messages=[{"role": "user", "content": build_user_prompt(topic, notes)}],
+            # Pydantic class -> JSON schema via the SDK's transform_schema, sent as
+            # output_config.format; the response is validated back into EpisodeDraft.
+            output_format=EpisodeDraft,
+            thinking={"type": "adaptive"},
+            output_config={"effort": "high"},
+            # If a safety classifier declines, the server retries on a fallback model.
+            betas=["server-side-fallback-2026-07-01"],
+            fallbacks="default",
+        ) as stream:
+            message = stream.get_final_message()
+    except anthropic.AuthenticationError as e:
+        raise PipelineError("Anthropic rejected the API key. Check ANTHROPIC_API_KEY in .env.") from e
+    except anthropic.NotFoundError as e:
+        raise PipelineError(f"Model '{model}' was not found for this API key: {e}") from e
+    except anthropic.RateLimitError as e:
+        raise PipelineError(f"Anthropic rate limit hit; retry shortly. {e}") from e
+    except anthropic.APIStatusError as e:
+        raise PipelineError(f"Anthropic API error {e.status_code}: {e.message}") from e
+    except anthropic.APIConnectionError as e:
+        raise PipelineError(f"Could not reach the Anthropic API: {e}") from e
+
+    if message.stop_reason == "refusal":
+        details = getattr(message, "stop_details", None)
+        raise PipelineError(f"Claude declined this topic (refusal). Details: {details}")
+    if message.stop_reason == "max_tokens":
+        raise PipelineError("Script hit max_tokens before finishing; try a narrower topic.")
+
+    usage = message.usage
+    log(f"Claude done: {usage.input_tokens} in / {usage.output_tokens} out tokens.")
+    draft = message.parsed_output
+    if draft is None:
+        text = "".join(b.text for b in message.content if b.type == "text")
+        draft = EpisodeDraft.model_validate_json(text)
+    return draft
+
+
+def draft_to_episode(draft: EpisodeDraft, slug: str, theme: str) -> Episode:
+    scenes = []
+    for i, s in enumerate(draft.scenes, start=1):
+        scenes.append(
+            Scene(
+                id=f"scene_{i:02d}",
+                narration_text=s.narration_text.strip(),
+                audio_file=None,
+                duration_in_frames=estimate_frames(s.narration_text),
+                visual=s.visual,
+            )
+        )
+    ep = Episode(
+        episode_title=draft.episode_title,
+        slug=slug,
+        theme=theme,  # type: ignore[arg-type]
+        fps=FPS,
+        shorts_scene_range=(draft.shorts_scene_start, draft.shorts_scene_end),
+        scenes=scenes,
+    )
+    ep.shorts_scene_range = fit_shorts_range(ep, ep.shorts_scene_range)
+    return ep
+
+
+def write_research_notes(ep: Episode, draft: EpisodeDraft, topic: str) -> Path:
+    p = EPISODES_DIR / ep.slug / "claims_to_verify.md"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    lines = [f"# Fact-check list: {ep.episode_title}", "", f"Topic brief: {topic}", ""]
+    lines += [f"- [ ] {c}" for c in draft.claims_to_verify] or ["- (none listed)"]
+    lines += ["", "## Narration", ""]
+    for s in ep.scenes:
+        lines += [f"**{s.id}** ({s.visual.template})", "", s.narration_text, ""]
+    p.write_text("\n".join(lines), encoding="utf-8")
+    return p
+
+
+# ── step 2: narration audio ────────────────────────────────────────────────
+
+
+def synthesize_tts(ep: Episode, model_id: str) -> None:
+    from elevenlabs import DialogueInput
+    from elevenlabs.client import ElevenLabs
+    from elevenlabs.core import ApiError
+
+    api_key = os.environ.get("ELEVENLABS_API_KEY")
+    voice_id = os.environ.get("ELEVENLABS_VOICE_ID")
+    if not api_key or not voice_id:
+        raise PipelineError("Set ELEVENLABS_API_KEY and ELEVENLABS_VOICE_ID in .env (or use --narration-dir).")
+
+    client = ElevenLabs(api_key=api_key)
+    out_dir = PUBLIC_EPISODES_DIR / ep.slug
+    out_dir.mkdir(parents=True, exist_ok=True)
+    uses_dialogue_api = model_id.startswith("eleven_v4")
+    log(
+        f"Synthesizing {len(ep.scenes)} clips with {model_id} via "
+        f"{'Text to Dialogue' if uses_dialogue_api else 'Text to Speech'} API..."
+    )
+
+    for i, scene in enumerate(ep.scenes):
+        prev_text = ep.scenes[i - 1].narration_text if i > 0 else None
+        next_text = ep.scenes[i + 1].narration_text if i + 1 < len(ep.scenes) else None
+        try:
+            if uses_dialogue_api:
+                # Eleven v4 is served through the Text to Dialogue endpoint. Its
+                # continuity fields are `previous_text` / `future_text`, max 100 chars.
+                audio = client.text_to_dialogue.convert(
+                    inputs=[DialogueInput(text=scene.narration_text, voice_id=voice_id)],
+                    model_id=model_id,
+                    output_format=TTS_OUTPUT_FORMAT,
+                    previous_text=prev_text[-100:] if prev_text else None,
+                    future_text=next_text[:100] if next_text else None,
+                )
+            else:
+                audio = client.text_to_speech.convert(
+                    voice_id,
+                    text=scene.narration_text,
+                    model_id=model_id,
+                    output_format=TTS_OUTPUT_FORMAT,
+                    previous_text=prev_text,
+                    next_text=next_text,
+                )
+            path = out_dir / f"{scene.id}.mp3"
+            with open(path, "wb") as f:
+                for chunk in audio:
+                    if chunk:
+                        f.write(chunk)
+        except ApiError as e:
+            raise PipelineError(f"ElevenLabs failed on {scene.id}: {e.status_code} {e.body}") from e
+        scene.audio_file = f"episodes/{ep.slug}/{scene.id}.mp3"
+        log(f"  {scene.id}.mp3 written")
+
+
+def import_narration(ep: Episode, narration_dir: Path) -> None:
+    """Use your own recordings: <narration_dir>/<scene_id>.(mp3|wav|m4a|...)."""
+    out_dir = PUBLIC_EPISODES_DIR / ep.slug
+    out_dir.mkdir(parents=True, exist_ok=True)
+    missing = []
+    for scene in ep.scenes:
+        src = next((narration_dir / f"{scene.id}{ext}" for ext in AUDIO_EXTS
+                    if (narration_dir / f"{scene.id}{ext}").exists()), None)
+        if src is None:
+            missing.append(scene.id)
+            continue
+        dst = out_dir / src.name
+        shutil.copy2(src, dst)
+        scene.audio_file = f"episodes/{ep.slug}/{src.name}"
+    if missing:
+        raise PipelineError(f"No recording found in {narration_dir} for: {', '.join(missing)}")
+    log(f"Imported {len(ep.scenes)} narration files from {narration_dir}")
+
+
+def apply_audio_durations(ep: Episode) -> None:
+    require_binary("ffprobe", "Install FFmpeg (it ships ffprobe): https://ffmpeg.org/download.html")
+    for scene in ep.scenes:
+        if not scene.audio_file:
+            # Pick up a clip dropped into remotion/public/episodes/<slug>/ by hand.
+            found = next((f"episodes/{ep.slug}/{scene.id}{ext}" for ext in AUDIO_EXTS
+                          if (PUBLIC_EPISODES_DIR / ep.slug / f"{scene.id}{ext}").exists()), None)
+            if not found:
+                log(f"  {scene.id}: no audio, keeping {scene.duration_in_frames} frames (silent)")
+                continue
+            scene.audio_file = found
+        path = REMOTION_DIR / "public" / scene.audio_file
+        if not path.exists():
+            raise PipelineError(f"Missing audio for {scene.id}: {path}")
+        secs = ffprobe_duration(path)
+        scene.duration_in_frames = frames_from_seconds(secs)
+        log(f"  {scene.id}: {secs:.2f}s -> {scene.duration_in_frames} frames")
+
+
+# ── step 3: render ─────────────────────────────────────────────────────────
+
+
+def render(ep: Episode, props_path: Path) -> List[Path]:
+    npx = require_binary("npx", "Install Node.js 18+ (https://nodejs.org), then run `npm install` in remotion/.")
+    if not (REMOTION_DIR / "node_modules").exists():
+        raise PipelineError("remotion/node_modules is missing. Run `cd remotion && npm install` first.")
+    out_dir = EPISODES_DIR / ep.slug
+    out_dir.mkdir(parents=True, exist_ok=True)
+    extra = []
+    browser = os.environ.get("REMOTION_BROWSER_EXECUTABLE")
+    if browser:
+        extra.append(f"--browser-executable={browser}")
+    concurrency = os.environ.get("REMOTION_CONCURRENCY")
+    if concurrency:
+        extra.append(f"--concurrency={concurrency}")
+
+    outputs = []
+    for comp, name in (("MainEpisode", "main_16x9.mp4"), ("VerticalShort", "short_9x16.mp4")):
+        out = out_dir / name
+        cmd = [npx, "remotion", "render", comp, str(out), f"--props={props_path}", *extra]
+        log(f"Rendering {comp} -> {out.relative_to(ROOT)}")
+        result = subprocess.run(cmd, cwd=REMOTION_DIR)
+        if result.returncode != 0:
+            raise PipelineError(f"Remotion render of {comp} failed (exit {result.returncode}).")
+        outputs.append(out)
+    return outputs
+
+
+# ── CLI ────────────────────────────────────────────────────────────────────
+
+
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="build_episode.py",
+        description="Topic brief -> Claude script + visual JSON -> narration -> ffprobe timing -> Remotion MP4s.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Modes:\n"
+            "  (default)   script + TTS + timing, writes episode.json, no render\n"
+            "  --dry-run   script only, estimated timings; no TTS, no render\n"
+            "  --render    full pipeline including both MP4 renders\n"
+            "  --skip-tts  reuse existing episode.json + audio, re-measure, re-render\n"
+        ),
+    )
+    p.add_argument("--topic", required=True, help="Topic brief, e.g. \"Why Global Shipping Choke Points Are Driving Inflation\".")
+    p.add_argument("--data-file", type=Path, help="Optional notes/statistics file the script must be grounded in.")
+    p.add_argument("--theme", choices=["light", "dark"], default="light", help="Visual theme (default: light).")
+    p.add_argument("--slug", help="Episode slug (default: derived from --topic).")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="Generate episode.json via Claude with estimated frame counts; skip TTS and rendering.")
+    mode.add_argument("--skip-tts", action="store_true", help="Reuse existing episode.json and audio files; re-measure with ffprobe and re-render.")
+    p.add_argument("--render", action="store_true", help="Run the full pipeline including `npx remotion render` for MainEpisode and VerticalShort.")
+    p.add_argument("--narration-dir", type=Path, help="Use your own recordings (<scene_id>.mp3/.wav) instead of ElevenLabs.")
+    p.add_argument("--model", default=os.environ.get("ANTHROPIC_MODEL", DEFAULT_CLAUDE_MODEL), help=f"Claude model (default: {DEFAULT_CLAUDE_MODEL}).")
+    p.add_argument("--tts-model", default=os.environ.get("ELEVENLABS_MODEL_ID", DEFAULT_TTS_MODEL), help=f"ElevenLabs model id (default: {DEFAULT_TTS_MODEL}).")
+    args = p.parse_args(argv)
+    if args.dry_run and args.render:
+        p.error("--dry-run skips rendering; drop --render, or drop --dry-run.")
+    if args.data_file and not args.data_file.exists():
+        p.error(f"--data-file not found: {args.data_file}")
+    if args.narration_dir and not args.narration_dir.is_dir():
+        p.error(f"--narration-dir is not a directory: {args.narration_dir}")
+    return args
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    load_dotenv(ROOT / ".env")
+    args = parse_args(argv)
+    slug = args.slug or slugify(args.topic)
+
+    try:
+        if args.skip_tts:
+            ep = load_episode(slug)
+            if args.narration_dir:
+                import_narration(ep, args.narration_dir)
+            ep.theme = args.theme
+            log(f"Re-timing '{ep.slug}' from existing audio...")
+            apply_audio_durations(ep)
+            ep.shorts_scene_range = fit_shorts_range(ep, ep.shorts_scene_range)
+        else:
+            if not os.environ.get("ANTHROPIC_API_KEY"):
+                raise PipelineError("Set ANTHROPIC_API_KEY in .env (see .env.example).")
+            notes = args.data_file.read_text(encoding="utf-8") if args.data_file else None
+            draft = generate_draft(args.topic, notes, args.model)
+            ep = draft_to_episode(draft, slug, args.theme)
+            notes_path = write_research_notes(ep, draft, args.topic)
+            log(f"Fact-check list: {notes_path.relative_to(ROOT)}")
+            if not args.dry_run:
+                if args.narration_dir:
+                    import_narration(ep, args.narration_dir)
+                else:
+                    synthesize_tts(ep, args.tts_model)
+                apply_audio_durations(ep)
+                ep.shorts_scene_range = fit_shorts_range(ep, ep.shorts_scene_range)
+
+        for w in lint_episode(ep):
+            log(f"warning: {w}")
+        main_json, public_json = write_episode(ep)
+        total = sum(s.duration_in_frames for s in ep.scenes) / FPS
+        a, b = ep.shorts_scene_range
+        log(
+            f"episode.json saved ({len(ep.scenes)} scenes, main {total / 60:.1f} min, "
+            f"short scenes {a}-{b} = {short_seconds(ep, a, b):.1f}s)."
+        )
+        log(f"  {main_json.relative_to(ROOT)}\n         {public_json.relative_to(ROOT)}")
+
+        if args.render or args.skip_tts:
+            for out in render(ep, public_json):
+                log(f"Done: {out.relative_to(ROOT)}")
+        elif args.dry_run:
+            log("Dry run complete. Preview with: cd remotion && npx remotion studio")
+    except PipelineError as e:
+        print(f"[engine] error: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

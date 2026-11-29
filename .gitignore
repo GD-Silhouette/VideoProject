@@ -1,0 +1,12 @@
+.env
+node_modules/
+__pycache__/
+*.pyc
+.venv/
+*.mp4
+*.mp3
+*.wav
+remotion/out/
+remotion/public/episodes/*/
+!remotion/public/episodes/.gitkeep
+.DS_Store

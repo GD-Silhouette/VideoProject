@@ -1,0 +1,22 @@
+{
+  "name": "data-explainer-remotion",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Remotion renderer for the data-explainer video engine",
+  "scripts": {
+    "studio": "remotion studio",
+    "typecheck": "tsc --noEmit",
+    "render:main": "remotion render MainEpisode",
+    "render:short": "remotion render VerticalShort"
+  },
+  "dependencies": {
+    "@remotion/cli": "4.0.547",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "remotion": "4.0.547"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "typescript": "^5.6.0"
+  }
+}

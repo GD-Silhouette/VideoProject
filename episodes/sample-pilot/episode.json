@@ -1,0 +1,132 @@
+{
+  "episode_title": "Why Shipping Choke Points Are Driving Inflation",
+  "slug": "sample-pilot",
+  "theme": "light",
+  "fps": 30,
+  "shorts_scene_range": [
+    1,
+    3
+  ],
+  "scenes": [
+    {
+      "id": "scene_01",
+      "narration_text": "Ninety percent of everything you own spent part of its life on a ship. And in 2024, a handful of narrow waterways quietly added a hidden tax to almost all of it. Not a tariff. Not a policy. Geography. Here is how a few miles of water ended up in your grocery bill.",
+      "audio_file": null,
+      "duration_in_frames": 623,
+      "visual": {
+        "template": "title_card",
+        "kicker": "Sample pilot · Global trade",
+        "headline": "Why Shipping Choke Points Are Driving Inflation",
+        "subtitle": "How a few narrow waterways became a hidden tax on almost everything you buy.",
+        "source_label": "Data explainer · Episode 0"
+      }
+    },
+    {
+      "id": "scene_02",
+      "narration_text": "Start with the price of moving one forty-foot container. In late 2023 it cost about fourteen hundred dollars on the global average. Then attacks in the Red Sea pushed carriers away from Suez. By July 2024, the same box cost nearly six thousand dollars. That is a fourfold jump in eight months.",
+      "audio_file": null,
+      "duration_in_frames": 611,
+      "visual": {
+        "template": "line_chart",
+        "title": "Cost to ship one 40-ft container",
+        "subtitle": "Global composite spot rate, USD per FEU",
+        "unit_prefix": "$",
+        "unit_suffix": "",
+        "points": [
+          {
+            "label": "Oct '23",
+            "value": 1420
+          },
+          {
+            "label": "Dec '23",
+            "value": 1660
+          },
+          {
+            "label": "Jan '24",
+            "value": 3780
+          },
+          {
+            "label": "Mar '24",
+            "value": 3110
+          },
+          {
+            "label": "May '24",
+            "value": 3990
+          },
+          {
+            "label": "Jul '24",
+            "value": 5900
+          },
+          {
+            "label": "Sep '24",
+            "value": 4210
+          },
+          {
+            "label": "Nov '24",
+            "value": 3430
+          }
+        ],
+        "highlight_index": 5,
+        "callout_text": "Peak: roughly 4x the pre-crisis rate",
+        "source": "Drewry World Container Index (approximate values, sample data)"
+      }
+    },
+    {
+      "id": "scene_03",
+      "narration_text": "Why does one canal matter so much? Because global trade funnels through a few chokepoints. The Strait of Malacca, the Suez Canal, the Strait of Hormuz, the Panama Canal. Block one, and ships reroute thousands of miles. Block two at once, like in 2024, and capacity simply disappears.",
+      "audio_file": null,
+      "duration_in_frames": 565,
+      "visual": {
+        "template": "bar_comparison",
+        "title": "Where global seaborne trade gets squeezed",
+        "subtitle": "Approximate share of world maritime trade volume passing through each route",
+        "unit_prefix": "",
+        "unit_suffix": "%",
+        "items": [
+          {
+            "label": "Strait of Malacca",
+            "value": 23,
+            "highlight": false
+          },
+          {
+            "label": "Suez Canal / Bab el-Mandeb",
+            "value": 12,
+            "highlight": true
+          },
+          {
+            "label": "Strait of Hormuz",
+            "value": 11,
+            "highlight": false
+          },
+          {
+            "label": "Panama Canal",
+            "value": 5,
+            "highlight": true
+          },
+          {
+            "label": "Turkish Straits",
+            "value": 3,
+            "highlight": false
+          }
+        ],
+        "source": "UNCTAD, IMF PortWatch (rounded, sample data)"
+      }
+    },
+    {
+      "id": "scene_04",
+      "narration_text": "Rerouting around the Cape of Good Hope adds roughly ten to fourteen days to an Asia to Europe voyage. Every extra day ties up ships, burns fuel and delays inventory. Economists at the IMF estimate shocks like this can lift core inflation for more than a year.",
+      "audio_file": null,
+      "duration_in_frames": 553,
+      "visual": {
+        "template": "metric_callout",
+        "title": "Extra distance when ships avoid Suez",
+        "metric_value": 3500,
+        "prefix": "+",
+        "suffix": " nm",
+        "decimals": 0,
+        "context_line": "About 10–14 extra days at sea on an Asia–Europe route",
+        "source": "Industry routing estimates (sample data)"
+      }
+    }
+  ]
+}
