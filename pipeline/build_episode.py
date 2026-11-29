@@ -19,6 +19,7 @@ Examples
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -107,18 +108,6 @@ def write_episode(ep: Episode) -> Tuple[Path, Path]:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text, encoding="utf-8")
     return paths
-
-
-def load_episode(slug: str) -> Episode:
-    for p in (EPISODES_DIR / slug / "episode.json", PUBLIC_EPISODES_DIR / slug / "episode.json"):
-        if p.exists():
-            try:
-                return Episode.model_validate_json(p.read_text(encoding="utf-8"))
-            except ValidationError as e:
-                raise PipelineError(f"{p} does not match the Episode schema:\n{e}") from e
-    raise PipelineError(
-        f"No episode.json found for slug '{slug}'. Run without --skip-tts first, or pass --slug."
-    )
 
 
 def short_seconds(ep: Episode, start: int, end: int) -> float:
@@ -273,7 +262,13 @@ def write_research_notes(ep: Episode, draft: LLMEpisodeDraft, topic: str) -> Pat
 # ── step 2: narration audio ────────────────────────────────────────────────
 
 
-def synthesize_tts(ep: Episode, model_id: str) -> None:
+def _tts_fingerprint(text: str, model_id: str, voice_id: str) -> str:
+    return hashlib.sha256(f"{model_id}|{voice_id}|{text.strip()}".encode("utf-8")).hexdigest()[:16]
+
+
+def synthesize_tts(ep: Episode, model_id: str, force: bool = False) -> None:
+    """One MP3 per scene. Scenes whose narration, voice and model are unchanged since
+    the last run keep their existing MP3 (no ElevenLabs characters spent)."""
     from elevenlabs import DialogueInput
     from elevenlabs.client import ElevenLabs
     from elevenlabs.core import ApiError
@@ -292,7 +287,21 @@ def synthesize_tts(ep: Episode, model_id: str) -> None:
         f"{'Text to Dialogue' if uses_dialogue_api else 'Text to Speech'} API..."
     )
 
+    tts_manifest_path = out_dir / "tts_manifest.json"
+    try:
+        tts_manifest = json.loads(tts_manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        tts_manifest = {}
+    reused = 0
+
     for i, scene in enumerate(ep.scenes):
+        fp = _tts_fingerprint(scene.narration_text, model_id, voice_id)
+        path = out_dir / f"{scene.id}.mp3"
+        if not force and path.exists() and tts_manifest.get(scene.id) == fp:
+            scene.audio_file = f"episodes/{ep.slug}/{scene.id}.mp3"
+            reused += 1
+            log(f"  {scene.id}.mp3 unchanged, reused")
+            continue
         prev_text = ep.scenes[i - 1].narration_text if i > 0 else None
         next_text = ep.scenes[i + 1].narration_text if i + 1 < len(ep.scenes) else None
         try:
@@ -315,15 +324,19 @@ def synthesize_tts(ep: Episode, model_id: str) -> None:
                     previous_text=prev_text,
                     next_text=next_text,
                 )
-            path = out_dir / f"{scene.id}.mp3"
             with open(path, "wb") as f:
                 for chunk in audio:
                     if chunk:
                         f.write(chunk)
         except ApiError as e:
+            tts_manifest_path.write_text(json.dumps(tts_manifest, indent=2), encoding="utf-8")
             raise PipelineError(f"ElevenLabs failed on {scene.id}: {e.status_code} {e.body}") from e
         scene.audio_file = f"episodes/{ep.slug}/{scene.id}.mp3"
-        log(f"  {scene.id}.mp3 written")
+        tts_manifest[scene.id] = fp
+        tts_manifest_path.write_text(json.dumps(tts_manifest, indent=2), encoding="utf-8")
+        log(f"  {scene.id}.mp3 written ({len(scene.narration_text)} chars)")
+    if reused:
+        log(f"Reused {reused} unchanged narration clip(s).")
 
 
 def import_narration(ep: Episode, narration_dir: Path) -> None:
@@ -382,7 +395,15 @@ def source_broll(ep: Episode) -> None:
     if not fetcher.has_any_provider:
         log("warning: PIXABAY_API_KEY / PEXELS_API_KEY not set; B-roll scenes will use their fallback metric.")
     log("Sourcing stock B-roll...")
+    originals = {s.id: s.visual for s in ep.scenes if s.visual.template == "broll_overlay"}
     stats = fetcher.process_episode(ep)
+    # Keep the script's broll_overlay scenes intact in episode.json (no lossy rewrite of
+    # your edits): a scene with no clip stays broll_overlay with video_file=null, which
+    # Remotion renders as the same fallback metric card, and a later run can retry.
+    for scene in ep.scenes:
+        if scene.id in originals and scene.visual.template != "broll_overlay":
+            originals[scene.id].video_file = None
+            scene.visual = originals[scene.id]
     log(f"B-roll: {stats['fetched']} fetched, {stats['kept']} kept, {stats['fallback']} fell back to metric_callout.")
 
 
@@ -425,6 +446,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Modes:\n"
+            "  --topic T            new script from Claude, then TTS + timing + B-roll (add --render for MP4s)\n"
+            "  --episode-json F     build from an existing episode.json (no Claude call; edits kept)\n"
+            "  --topic T --skip-llm same, using episodes/<slug>/episode.json\n"
             "  (default)   script + TTS + timing, writes episode.json, no render\n"
             "  --dry-run   script only, estimated timings; no TTS, no render\n"
             "  --render    full pipeline including both MP4 renders\n"
@@ -432,19 +456,32 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
             "  --skip-broll  no stock-footage API calls; keep existing B-roll clips\n"
         ),
     )
-    p.add_argument("--topic", required=True, help="Topic brief, e.g. \"Why Global Shipping Choke Points Are Driving Inflation\".")
+    source = p.add_mutually_exclusive_group(required=True)
+    source.add_argument("--topic", help="Topic brief: Claude writes a brand-new script (e.g. \"Why Global Shipping Choke Points Are Driving Inflation\").")
+    source.add_argument("--episode-json", type=Path, help="Existing episode.json to build from (e.g. episodes/ai-power-grid/episode.json). Skips Claude entirely; your edits are kept.")
     p.add_argument("--data-file", type=Path, help="Optional notes/statistics file the script must be grounded in.")
-    p.add_argument("--theme", choices=["light", "dark"], default="light", help="Visual theme (default: light).")
+    p.add_argument("--theme", choices=["light", "dark"], default=None, help="Visual theme (default: light for new scripts; the JSON's own theme with --episode-json).")
+    p.add_argument("--skip-llm", action="store_true", help="With --topic: load episodes/<slug>/episode.json instead of calling Claude (same as --episode-json on that file).")
     p.add_argument("--slug", help="Episode slug (default: derived from --topic).")
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="Generate episode.json via Claude with estimated frame counts; skip TTS and rendering.")
     mode.add_argument("--skip-tts", action="store_true", help="Reuse existing episode.json and audio files; re-measure with ffprobe and re-render.")
     p.add_argument("--render", action="store_true", help="Run the full pipeline including `npx remotion render` for MainEpisode and VerticalShort.")
     p.add_argument("--skip-broll", action="store_true", help="Don't query stock APIs; keep existing B-roll paths (e.g. after swapping a clip by hand).")
+    p.add_argument("--force-tts", action="store_true", help="Re-synthesize every narration clip, even unchanged ones.")
     p.add_argument("--narration-dir", type=Path, help="Use your own recordings (<scene_id>.mp3/.wav) instead of ElevenLabs.")
     p.add_argument("--model", default=os.environ.get("ANTHROPIC_MODEL", DEFAULT_CLAUDE_MODEL), help=f"Claude model (default: {DEFAULT_CLAUDE_MODEL}).")
     p.add_argument("--tts-model", default=os.environ.get("ELEVENLABS_MODEL_ID", DEFAULT_TTS_MODEL), help=f"ElevenLabs model id (default: {DEFAULT_TTS_MODEL}).")
     args = p.parse_args(argv)
+    if args.episode_json is not None:
+        if not args.episode_json.is_file():
+            p.error(f"--episode-json not found: {args.episode_json}")
+        if args.dry_run:
+            p.error("--dry-run writes a new script with Claude; it can't be combined with --episode-json.")
+        if args.data_file:
+            p.error("--data-file is only used when Claude writes a script (--topic).")
+    if args.skip_llm and args.dry_run:
+        p.error("--skip-llm loads an existing script, so there is nothing for --dry-run to do.")
     if args.dry_run and args.render:
         p.error("--dry-run skips rendering; drop --render, or drop --dry-run.")
     if args.data_file and not args.data_file.exists():
@@ -454,48 +491,83 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     return args
 
 
+def load_episode_file(path: Path) -> Episode:
+    try:
+        return Episode.model_validate_json(path.read_text(encoding="utf-8"))
+    except ValidationError as e:
+        raise PipelineError(f"{path} does not match the Episode schema:\n{e}") from e
+
+
+def produce_media(ep: Episode, args: argparse.Namespace) -> None:
+    """Narration -> ffprobe timing -> B-roll, for an episode whose script is settled."""
+    if args.skip_tts:
+        if args.narration_dir:
+            import_narration(ep, args.narration_dir)
+        log(f"--skip-tts: re-timing '{ep.slug}' from existing audio...")
+    elif args.narration_dir:
+        import_narration(ep, args.narration_dir)
+    else:
+        synthesize_tts(ep, args.tts_model, force=args.force_tts)
+    apply_audio_durations(ep)
+    if args.skip_broll:
+        log("--skip-broll: keeping existing B-roll paths, no stock API calls.")
+    else:
+        source_broll(ep)
+    ep.shorts_scene_range = fit_shorts_range(ep, ep.shorts_scene_range)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     load_dotenv(ROOT / ".env")
     args = parse_args(argv)
-    slug = args.slug or slugify(args.topic)
+    extra_json_target: Optional[Path] = None
 
     try:
-        if args.skip_tts:
-            ep = load_episode(slug)
-            if args.narration_dir:
-                import_narration(ep, args.narration_dir)
-            ep.theme = args.theme
-            log(f"Re-timing '{ep.slug}' from existing audio...")
-            apply_audio_durations(ep)
-            if args.skip_broll:
-                log("--skip-broll: keeping existing B-roll paths, no stock API calls.")
-            else:
-                source_broll(ep)
-            ep.shorts_scene_range = fit_shorts_range(ep, ep.shorts_scene_range)
+        # ── where the script comes from ──
+        if args.episode_json is not None:
+            ep = load_episode_file(args.episode_json)
+            if args.slug:
+                ep.slug = args.slug
+            extra_json_target = args.episode_json.resolve()
+            log(f"Loaded {args.episode_json} ('{ep.slug}', {len(ep.scenes)} scenes). No Claude call.")
+            from_existing = True
+        elif args.skip_llm or args.skip_tts:
+            slug = args.slug or slugify(args.topic)
+            path = EPISODES_DIR / slug / "episode.json"
+            if not path.exists():
+                raise PipelineError(
+                    f"{path.relative_to(ROOT)} doesn't exist yet. Run with --topic (and --dry-run) first, "
+                    "or pass --episode-json with the right file."
+                )
+            ep = load_episode_file(path)
+            log(f"Loaded {path.relative_to(ROOT)} ({len(ep.scenes)} scenes). No Claude call.")
+            from_existing = True
         else:
+            from_existing = False
+            slug = args.slug or slugify(args.topic)
             if not os.environ.get("ANTHROPIC_API_KEY"):
                 os.environ.pop("ANTHROPIC_API_KEY", None)  # an empty value would shadow `ant` login
                 log("ANTHROPIC_API_KEY not set; using your `ant auth login` profile if there is one.")
             notes = args.data_file.read_text(encoding="utf-8") if args.data_file else None
             draft = generate_draft(args.topic, notes, args.model)
-            ep = finalize_draft(draft, slug, args.theme)
+            ep = finalize_draft(draft, slug, args.theme or "light")
             notes_path = write_research_notes(ep, draft, args.topic)
             log(f"Fact-check list: {notes_path.relative_to(ROOT)}")
-            if not args.dry_run:
-                if args.narration_dir:
-                    import_narration(ep, args.narration_dir)
-                else:
-                    synthesize_tts(ep, args.tts_model)
-                apply_audio_durations(ep)
-                if not args.skip_broll:
-                    source_broll(ep)
-                ep.shorts_scene_range = fit_shorts_range(ep, ep.shorts_scene_range)
-            else:
-                log("Dry run: B-roll not sourced yet; broll scenes preview with their fallback metric.")
+
+        if from_existing and args.theme:
+            ep.theme = args.theme
+
+        # ── media ──
+        if args.dry_run:
+            log("Dry run: B-roll not sourced yet; broll scenes preview with their fallback metric.")
+        else:
+            produce_media(ep, args)
 
         for w in lint_episode(ep):
             log(f"warning: {w}")
         main_json, public_json = write_episode(ep)
+        if extra_json_target and extra_json_target not in (main_json.resolve(), public_json.resolve()):
+            extra_json_target.write_text(main_json.read_text(encoding="utf-8"), encoding="utf-8")
+            log(f"  also updated {args.episode_json}")
         total = sum(s.duration_in_frames for s in ep.scenes) / FPS
         a, b = ep.shorts_scene_range
         log(
@@ -504,7 +576,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         log(f"  {main_json.relative_to(ROOT)}\n         {public_json.relative_to(ROOT)}")
 
-        if args.render or args.skip_tts:
+        # Legacy shortcut: `--topic ... --skip-tts` always re-renders.
+        if args.render or (args.skip_tts and args.topic and args.episode_json is None):
             for out in render(ep, public_json):
                 log(f"Done: {out.relative_to(ROOT)}")
         elif args.dry_run:

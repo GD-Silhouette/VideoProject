@@ -58,28 +58,45 @@ npx remotion studio                  # live preview in the browser
 
 ## Run the pipeline
 
+### Recommended: two steps (review the script before spending narration credits)
+
+```powershell
+# Step 1 — Claude writes the script only (no ElevenLabs, no Pixabay, no render)
+python pipeline/build_episode.py --topic "Why the AI Boom Is Straining the Power Grid" --data-file notes/ai-grid.txt --dry-run
+#   → episodes/why-the-ai-boom-is-straining-the-power-grid/episode.json
+#   → episodes/why-the-ai-boom-is-straining-the-power-grid/claims_to_verify.md
+
+# Review: fact-check claims_to_verify.md, edit episode.json by hand (narration, titles, numbers, B-roll queries),
+# and preview in the browser with:  cd remotion; npx remotion studio
+
+# Step 2 — narrate, time, fetch B-roll and render from YOUR edited file (no Claude call)
+python pipeline/build_episode.py --episode-json episodes/why-the-ai-boom-is-straining-the-power-grid/episode.json --render
+```
+
+Step 2 never calls Claude and never rewrites your script: it only fills in `audio_file`, `duration_in_frames`, B-roll `video_file` and the Short range. It keeps the JSON's own `slug` and `theme` (pass `--theme` to override). `--topic "<same topic>" --skip-llm` does the same using `episodes/<slug>/episode.json`.
+
+**Narration is reused when nothing changed.** Each scene's MP3 is fingerprinted (text + voice + model) in `remotion/public/episodes/<slug>/tts_manifest.json`. Re-running step 2 after editing one scene re-voices only that scene, which matters on the ElevenLabs free tier. `--force-tts` re-voices everything.
+
+Re-render only (no ElevenLabs, no Pixabay): `--episode-json <file> --skip-tts --skip-broll --render`.
+
+### Other examples
+
 ```bash
-# Dry run: Claude writes episode.json with estimated timings (no TTS, no render)
-python pipeline/build_episode.py --topic "Why Global Shipping Choke Points Are Driving Inflation" --dry-run
+# Everything in one go: script → narration → timing → B-roll → both MP4s
+python pipeline/build_episode.py --topic "Why Global Shipping Choke Points Are Driving Inflation" --data-file notes/shipping.txt --render
 
-# Full run: script → narration → timing → both MP4s
-python pipeline/build_episode.py \
-  --topic "Why Global Shipping Choke Points Are Driving Inflation" \
-  --data-file notes/shipping.txt --theme light --render
-
-# Re-render after editing episode.json or swapping audio (no Claude/ElevenLabs spend)
-python pipeline/build_episode.py --topic "Why Global Shipping Choke Points Are Driving Inflation" --skip-tts
-
-# Use your own recorded narration instead of ElevenLabs
-#   put scene_01.mp3, scene_02.mp3 … (or .wav/.m4a) in one folder
-python pipeline/build_episode.py --topic "..." --narration-dir ~/recordings/ep01 --render
+# Use your own recorded narration instead of ElevenLabs (scene_01.mp3, scene_02.mp3 … or .wav/.m4a)
+python pipeline/build_episode.py --episode-json episodes/<slug>/episode.json --narration-dir ~/recordings/ep01 --render
 ```
 
 | Flag | What it does |
 |---|---|
-| `--topic` (required) | Topic brief. Also sets the slug unless `--slug` is given. |
+| `--topic` | Topic brief: Claude writes a new script. Also sets the slug unless `--slug` is given. (One of `--topic` / `--episode-json` is required.) |
+| `--episode-json` | Build from an existing `episode.json`: no Claude call, your edits kept. |
+| `--skip-llm` | With `--topic`: load `episodes/<slug>/episode.json` instead of calling Claude. |
+| `--force-tts` | Re-voice every scene even if its narration is unchanged. |
 | `--data-file` | Notes/statistics Claude must ground the script in. |
-| `--theme light\|dark` | Visual theme (default `light`). |
+| `--theme light\|dark` | Visual theme (default `light` for new scripts; the JSON's own theme with `--episode-json`). |
 | `--dry-run` | Claude only; estimated `duration_in_frames`; no TTS, no render. |
 | `--render` | Full pipeline including both renders. Without it, the default run stops after `episode.json` + audio. |
 | `--skip-tts` | Reuse `episodes/<slug>/episode.json` and existing audio, re-measure with ffprobe, re-render. |
@@ -89,7 +106,7 @@ python pipeline/build_episode.py --topic "..." --narration-dir ~/recordings/ep01
 
 Each Claude run also writes `episodes/<slug>/claims_to_verify.md`: every number and claim in the script, with the source Claude relied on, plus the full narration. **Fact-check it before publishing.**
 
-Recommended loop: `--dry-run` → read `claims_to_verify.md` and edit `episodes/<slug>/episode.json` → preview in `npx remotion studio` → full run with `--narration-dir`, or a TTS run followed by `--skip-tts`.
+Recommended loop: `--topic ... --dry-run` → read `claims_to_verify.md` and edit `episodes/<slug>/episode.json` → preview in `npx remotion studio` → `--episode-json episodes/<slug>/episode.json --render`. Re-running that last command only re-voices scenes whose narration changed.
 
 ## Stock B-roll
 
@@ -115,6 +132,8 @@ Runs the whole Python pipeline with Claude and ElevenLabs intercepted at the HTT
 python tests/offline_selftest.py            # script → TTS → ffprobe → episode.json
 python tests/offline_selftest.py --render   # …and both MP4s
 python tests/broll_selftest.py              # B-roll search/QC/cache/download/fallback with a mocked Pixabay
+python tests/schema_smoketest.py            # flat LLM schema is union-free and round-trips every template
+python tests/episode_json_selftest.py       # --episode-json / --skip-llm, edits kept, unchanged narration reused
 ```
 
 ## Layout
@@ -127,7 +146,7 @@ remotion/   src/types/episode.ts  src/theme.ts  src/Root.tsx
             src/compositions/{MainEpisode,VerticalShort}.tsx  src/lib/{format,layout}.ts
             public/episodes/<slug>/   ← narration MP3s + a copy of episode.json (staticFile root)
 episodes/   sample-pilot/episode.json  <slug>/{episode.json,claims_to_verify.md,broll_manifest.json,main_16x9.mp4,short_9x16.mp4}
-tests/      offline_selftest.py  broll_selftest.py
+tests/      offline_selftest.py  broll_selftest.py  schema_smoketest.py  episode_json_selftest.py
 ```
 
 `remotion/src/types/episode.ts` and `pipeline/schemas.py` define the same schema; change both together.
