@@ -200,7 +200,14 @@ def lint_episode(ep: Episode) -> List[str]:
 def generate_draft(topic: str, notes: Optional[str], model: str) -> EpisodeDraft:
     import anthropic
 
-    client = anthropic.Anthropic()  # reads ANTHROPIC_API_KEY
+    try:
+        # Credentials: ANTHROPIC_API_KEY, else the profile saved by `ant auth login`.
+        client = anthropic.Anthropic()
+    except anthropic.AnthropicError as e:
+        raise PipelineError(
+            "No Anthropic credentials found. Either run `ant auth login` once on this machine, "
+            "or put ANTHROPIC_API_KEY in .env."
+        ) from e
     log(f"Writing script with {model} (structured output, streaming)...")
     try:
         with client.beta.messages.stream(
@@ -219,7 +226,7 @@ def generate_draft(topic: str, notes: Optional[str], model: str) -> EpisodeDraft
         ) as stream:
             message = stream.get_final_message()
     except anthropic.AuthenticationError as e:
-        raise PipelineError("Anthropic rejected the API key. Check ANTHROPIC_API_KEY in .env.") from e
+        raise PipelineError("Anthropic rejected the credentials. Check ANTHROPIC_API_KEY in .env or re-run `ant auth login`.") from e
     except anthropic.NotFoundError as e:
         raise PipelineError(f"Model '{model}' was not found for this API key: {e}") from e
     except anthropic.RateLimitError as e:
@@ -456,7 +463,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             ep.shorts_scene_range = fit_shorts_range(ep, ep.shorts_scene_range)
         else:
             if not os.environ.get("ANTHROPIC_API_KEY"):
-                raise PipelineError("Set ANTHROPIC_API_KEY in .env (see .env.example).")
+                os.environ.pop("ANTHROPIC_API_KEY", None)  # an empty value would shadow `ant` login
+                log("ANTHROPIC_API_KEY not set; using your `ant auth login` profile if there is one.")
             notes = args.data_file.read_text(encoding="utf-8") if args.data_file else None
             draft = generate_draft(args.topic, notes, args.model)
             ep = draft_to_episode(draft, slug, args.theme)

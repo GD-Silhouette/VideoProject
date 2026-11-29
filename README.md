@@ -19,7 +19,10 @@ topic + notes ─► Claude (claude-sonnet-5-5, structured output) ─► script
 - **Python 3.10+**
 - **Node.js 18+** (with `npx`)
 - **FFmpeg + ffprobe** on `PATH` (`brew install ffmpeg`, `winget install Gyan.FFmpeg`, or `apt install ffmpeg`)
-- An **Anthropic API key** and an **ElevenLabs API key + voice ID** (not needed for the sample render)
+- Anthropic access: either sign in once with the `ant` CLI (`ant auth login`, no key needed) or an **Anthropic API key**
+- An **ElevenLabs API key + voice ID** (or your own recordings via `--narration-dir`)
+
+Neither is needed for the sample render.
 
 ## Setup
 
@@ -33,7 +36,7 @@ pip install -r pipeline/requirements.txt
 cd remotion && npm install && cd ..
 
 # 3. Keys
-cp .env.example .env                 # then fill in the three values
+cp .env.example .env                 # then fill in the values (Windows: copy .env.example .env)
 ```
 
 Remotion downloads its own headless Chrome on the first render. If your machine blocks that download, point it at an installed Chrome instead:
