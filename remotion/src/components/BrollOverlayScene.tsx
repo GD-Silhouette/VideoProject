@@ -126,6 +126,7 @@ export const BrollOverlayScene: React.FC<{ visual: BrollOverlayVisual; t: ThemeT
               transform: `translateY(${(1 - headIn) * 34}px)`,
               textShadow: "0 2px 24px rgba(0,0,0,0.35)",
               overflowWrap: "anywhere",
+              textWrap: "balance", // no single orphaned word on line 2
             }}
           >
             {visual.headline}
